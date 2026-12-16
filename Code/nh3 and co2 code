@@ -1,0 +1,198 @@
+#include "main.h"
+#include <string.h>
+#include <stdio.h>
+
+UART_HandleTypeDef huart2; // ESP32 Debug (115200 baud)
+UART_HandleTypeDef huart6; // Gedeelde bus: GMP343 (CO2) & Axetris LGD (NH3)
+
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_USART2_UART_Init(void);
+static void MX_USART6_UART_Init(uint32_t baudrate);
+
+// Hulpfuncties om een pin HOOG te zetten of volledig te laten ZWEVEN (High-Z)
+void Set_Pin_High(GPIO_TypeDef* GPIOx, uint16_t GPIO_Pin)
+{
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+    GPIO_InitStruct.Pin = GPIO_Pin;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOx, &GPIO_InitStruct);
+    HAL_GPIO_WritePin(GPIOx, GPIO_Pin, GPIO_PIN_SET);
+}
+
+void Set_Pin_Float(GPIO_TypeDef* GPIOx, uint16_t GPIO_Pin)
+{
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+    GPIO_InitStruct.Pin = GPIO_Pin;
+    GPIO_InitStruct.Mode = GPIO_MODE_INPUT; // Zwevend (High-Z)
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOx, &GPIO_InitStruct);
+}
+
+int main(void)
+{
+    HAL_Init();
+    SystemClock_Config();
+    MX_GPIO_Init();
+    MX_USART2_UART_Init();
+
+    char co2_cmd[] = "SEND\r";
+    uint8_t nh3_cmd[] = {0x7B, 0x56, 0x08, 0x00, 0x00, 0x00, 0x27, 0x7D};
+    uint8_t co2_rx_buf[128]; // Verhoogde buffer voor CO2
+    uint8_t nh3_rx_buf[128]; // Buffer voor meerdere NH3-pakketten
+    char msg_buf[80];
+
+    while (1)
+    {
+        // ==========================================
+        // STAP 1: LEES CO2 (GMP343 - 19200 baud)
+        // ==========================================
+        // 1. SWITCH
+        Set_Pin_Float(GPIOA, Enable_HN3_Pin); // NH3 zwevend
+        Set_Pin_High(GPIOA, Enable_CO2_Pin);  // CO2 AAN
+        HAL_UART_DeInit(&huart6);
+        MX_USART6_UART_Init(19200);
+        HAL_Delay(2000); // Opstarttijd GMP343
+
+        // 2. CLEAR (Software buffer + Hardware RX-register & overrun-vlag)
+        memset(co2_rx_buf, 0, sizeof(co2_rx_buf));
+        __HAL_UART_CLEAR_OREFLAG(&huart6);
+        __HAL_UART_FLUSH_DRREGISTER(&huart6);
+
+        // 3. TRANSMIT & READ
+        HAL_UART_Transmit(&huart6, (uint8_t*)co2_cmd, strlen(co2_cmd), 100);
+        HAL_UART_Receive(&huart6, co2_rx_buf, sizeof(co2_rx_buf) - 1, 500);
+
+        if (strlen((char*)co2_rx_buf) > 0)
+        {
+            HAL_UART_Transmit(&huart2, (uint8_t*)"CO2: ", 5, 50);
+            HAL_UART_Transmit(&huart2, co2_rx_buf, strlen((char*)co2_rx_buf), 100);
+        }
+        else
+        {
+            char err[] = "CO2: Geen antwoord\r\n";
+            HAL_UART_Transmit(&huart2, (uint8_t*)err, strlen(err), 100);
+        }
+
+        // ==========================================
+        // STAP 2: LEES NH3 (Axetris LGD - meerdere pakketten)
+        // ==========================================
+        // 1. SWITCH
+        Set_Pin_Float(GPIOA, Enable_CO2_Pin); // CO2 zwevend
+        Set_Pin_High(GPIOA, Enable_HN3_Pin);  // NH3 AAN
+        HAL_UART_DeInit(&huart6);
+        MX_USART6_UART_Init(9600); // <-- Verander naar juiste NH3 baudrate!
+        HAL_Delay(2000); // Opstarttijd NH3
+
+        // 2. CLEAR (Software buffer + Hardware RX-register & overrun-vlag)
+        memset(nh3_rx_buf, 0, sizeof(nh3_rx_buf));
+        __HAL_UART_CLEAR_OREFLAG(&huart6);
+        __HAL_UART_FLUSH_DRREGISTER(&huart6);
+
+        // 3. TRANSMIT & READ
+        HAL_UART_Transmit(&huart6, nh3_cmd, sizeof(nh3_cmd), 100);
+        HAL_UART_Receive(&huart6, nh3_rx_buf, sizeof(nh3_rx_buf), 1000);
+
+        uint16_t rx_len = huart6.RxXferSize - huart6.RxXferCount;
+
+        HAL_UART_Transmit(&huart2, (uint8_t*)"NH3 HEX: ", 9, 50);
+        if (rx_len > 0)
+        {
+            for (uint16_t i = 0; i < rx_len; i++)
+            {
+                snprintf(msg_buf, sizeof(msg_buf), "%02X ", nh3_rx_buf[i]);
+                HAL_UART_Transmit(&huart2, (uint8_t*)msg_buf, strlen(msg_buf), 50);
+            }
+        }
+        else
+        {
+            char err_nh3[] = "Geen antwoord";
+            HAL_UART_Transmit(&huart2, (uint8_t*)err_nh3, strlen(err_nh3), 50);
+        }
+        HAL_UART_Transmit(&huart2, (uint8_t*)"\r\n", 2, 50);
+
+        HAL_GPIO_TogglePin(GPIOB, LED1_Pin);
+    }
+}
+
+void SystemClock_Config(void)
+{
+    RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+    RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+    __HAL_RCC_PWR_CLK_ENABLE();
+    __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE2);
+
+    RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+    RCC_OscInitStruct.HSEState = RCC_HSE_ON;
+    RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+    RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+    RCC_OscInitStruct.PLL.PLLM = 16;
+    RCC_OscInitStruct.PLL.PLLN = 336;
+    RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV4;
+    RCC_OscInitStruct.PLL.PLLQ = 7;
+    if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) Error_Handler();
+
+    RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+    RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+    RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
+    RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
+    RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+    if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK) Error_Handler();
+}
+
+static void MX_USART2_UART_Init(void)
+{
+    huart2.Instance = USART2;
+    huart2.Init.BaudRate = 115200;
+    huart2.Init.WordLength = UART_WORDLENGTH_8B;
+    huart2.Init.StopBits = UART_STOPBITS_1;
+    huart2.Init.Parity = UART_PARITY_NONE;
+    huart2.Init.Mode = UART_MODE_TX_RX;
+    huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+    huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+    if (HAL_UART_Init(&huart2) != HAL_OK) Error_Handler();
+}
+
+static void MX_USART6_UART_Init(uint32_t baudrate)
+{
+    huart6.Instance = USART6;
+    huart6.Init.BaudRate = baudrate;
+    huart6.Init.WordLength = UART_WORDLENGTH_8B;
+    huart6.Init.StopBits = UART_STOPBITS_1;
+    huart6.Init.Parity = UART_PARITY_NONE;
+    huart6.Init.Mode = UART_MODE_TX_RX;
+    huart6.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+    huart6.Init.OverSampling = UART_OVERSAMPLING_16;
+    if (HAL_UART_Init(&huart6) != HAL_OK) Error_Handler();
+}
+
+static void MX_GPIO_Init(void)
+{
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+    __HAL_RCC_GPIOH_CLK_ENABLE();
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+
+    // Start beide Enable-pinnen zwevend (INPUT / High-Z)
+    GPIO_InitStruct.Pin = Enable_CO2_Pin | Enable_HN3_Pin;
+    GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    HAL_GPIO_WritePin(GPIOB, LED1_Pin, GPIO_PIN_RESET);
+    GPIO_InitStruct.Pin = LED1_Pin;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+}
+
+void Error_Handler(void)
+{
+    __disable_irq();
+    while (1) {}
+}
