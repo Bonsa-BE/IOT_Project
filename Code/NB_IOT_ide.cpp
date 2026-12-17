@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : NB-IoT (BC66) MQTT connect + SD logging (ported from Arduino)
+  * @brief          : NB-IoT (BC66) MQTT connect, modem on USART2, debug off
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -16,7 +16,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdbool.h>
-#include <stdarg.h>
+//#include <stdarg.h>              /* only needed for the debug function */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -44,12 +44,36 @@ UART_HandleTypeDef huart6;
 
 /* USER CODE BEGIN PV */
 
-/* ---- Modem UART: USART6 (PC6 TX / PC7 RX), 115200 baud ----
- * USART2 (PA2/PA3, ST-LINK VCP) is used for debug output.
- * For the PCB, swap to (&huart2) and move the debug output elsewhere.
+/* ---- Modem UART: USART2 (PA2 TX / PA3 RX), 115200 baud ---- */
+#define MODEM_UART          (&huart2)
+
+/* ---- Debug output: DISABLED ----
+ * All dbg(...) calls compile to nothing. To re-enable, remove the macro
+ * below, uncomment the function and the <stdarg.h> include, and make sure
+ * DEBUG_UART points to a UART that is free.
  */
-#define MODEM_UART          (&huart2) //(&huart2) for PCB
+#define dbg(...)            ((void)0)
+
+/*
 #define DEBUG_UART          (&huart6)
+
+static void dbg(const char *fmt, ...)
+{
+  char buf[128];
+  va_list ap;
+
+  va_start(ap, fmt);
+  int len = vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+
+  if (len > 0)
+  {
+    if (len > (int)sizeof(buf) - 1)
+      len = (int)sizeof(buf) - 1;
+    HAL_UART_Transmit(DEBUG_UART, (uint8_t *)buf, (uint16_t)len, 100);
+  }
+}
+*/
 
 /* ---- FatFs objects: names depend on how the driver was generated ----
  * CubeMX SD/SPI driver     : SDFatFS  / SDPath
@@ -61,7 +85,7 @@ UART_HandleTypeDef huart6;
 /* ---- MQTT configuration ---- */
 static const char     MQTT_BROKER[]    = "broker.hivemq.com";
 static const uint16_t MQTT_PORT        = 1883;
-static const char     MQTT_CLIENT_ID[] = "STM32";
+static const char     MQTT_CLIENT_ID[] = "STM32_schetenmeter";
 static const char     MQTT_TOPIC[]     = "schetenmeters";
 
 /* ---- State flags ---- */
@@ -103,26 +127,6 @@ static void MX_I2C3_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-
-/* ---------------------------------------------------------------- */
-/* Debug output on USART2 (ST-LINK virtual COM port, 115200)       */
-/* ---------------------------------------------------------------- */
-static void dbg(const char *fmt, ...)
-{
-  char buf[128];
-  va_list ap;
-
-  va_start(ap, fmt);
-  int len = vsnprintf(buf, sizeof(buf), fmt, ap);
-  va_end(ap);
-
-  if (len > 0)
-  {
-    if (len > (int)sizeof(buf) - 1)
-      len = (int)sizeof(buf) - 1;
-    HAL_UART_Transmit(DEBUG_UART, (uint8_t *)buf, (uint16_t)len, 100);
-  }
-}
 
 /* ---------------------------------------------------------------- */
 /* Heartbeat LED                                                    */
@@ -318,42 +322,40 @@ static void openMQTT(void)
 
   typedef struct { const char *cmd; uint32_t waitMs; } diag_t;
 
-
   mqttOpenPending    = false;
   mqttConnectPending = false;
   mqttConnected      = false;
 
-  /* 1. Wait for the network (up to 60 s) */
-  //modemSend("AT+QRST=1\r\n");    modemWait(1500);     /* reset module, only do when severe lockup*/
+  /* 1. Clean up old sessions, then wait for the network (up to 60 s) */
+  //modemSend("AT+QRST=1\r\n");    modemWait(1500);   /* reset module, only on severe lockup */
   modemSend("AT+QMTOPEN?\r\n");    modemWait(1500);   /* shows any open client */
   modemSend("AT+QMTDISC=0\r\n");   modemWait(2000);   /* disconnect MQTT, ERROR if none */
   modemSend("AT+QMTCLOSE=0\r\n");  modemWait(2000);   /* close the network socket */
   waitForNetwork(60000);
+
   dbg("\r\n========== CHECK/SET DNS ==========\r\n");
   modemSend("AT+QIDNSCFG=1\r\n");                          modemWait(1500);   /* current */
   modemSend("AT+QIDNSCFG=1,\"8.8.8.8\",\"8.8.4.4\"\r\n");  modemWait(1500);   /* set */
   modemSend("AT+QIDNSCFG=1\r\n");                          modemWait(1500);   /* verify */
 
-  /* 2. Diagnostics, replies are now read and printed while waiting */
+  /* 2. Diagnostics (replies are read while waiting; only visible with debug on) */
   dbg("\r\n========== NETWORK DIAGNOSTICS ==========\r\n");
 
   static const diag_t diagnostics[] =
-    {
-      { "AT+CPIN?\r\n",                       1500 },
-      { "AT+CSQ\r\n",                         1500 },
-      { "AT+CEREG?\r\n",                      1500 },
-      { "AT+CGATT?\r\n",                      1500 },
-      { "AT+CGDCONT?\r\n",                    1500 },
-      { "AT+CGPADDR\r\n",                     1500 }
-    };
+  {
+    { "AT+CPIN?\r\n",     1500 },
+    { "AT+CSQ\r\n",       1500 },
+    { "AT+CEREG?\r\n",    1500 },
+    { "AT+CGATT?\r\n",    1500 },
+    { "AT+CGDCONT?\r\n",  1500 },
+    { "AT+CGPADDR\r\n",   1500 }
+  };
 
-    for (unsigned int i = 0; i < sizeof(diagnostics) / sizeof(diagnostics[0]); i++)
-    {
-      modemSend(diagnostics[i].cmd);
-      modemWait(diagnostics[i].waitMs);
-    }
-
-
+  for (unsigned int i = 0; i < sizeof(diagnostics) / sizeof(diagnostics[0]); i++)
+  {
+    modemSend(diagnostics[i].cmd);
+    modemWait(diagnostics[i].waitMs);
+  }
 
   dbg("\r\n========== END DIAGNOSTICS ==========\r\n");
 
@@ -392,7 +394,9 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
   if (huart->Instance == MODEM_UART->Instance)
   {
     uint16_t next = (uint16_t)((rxHead + 1U) % RX_BUF_SIZE);
-    HAL_GPIO_TogglePin(GPIOB, LED2_Pin);
+
+    HAL_GPIO_TogglePin(GPIOB, LED2_Pin);   /* LED2 flickers on every received byte */
+
     if (next != rxTail)
     {
       rxBuf[rxHead] = rxByte;
@@ -457,48 +461,8 @@ int main(void)
                     LED0_Pin|LED1_Pin|LED2_Pin|LED3_Pin,
                     GPIO_PIN_RESET);
 
-  dbg("\r\n=== Boot: BC66 MQTT test ===\r\n");
-
-  /* MODEM UART TEST (polling, before interrupt reception starts) */
-  uint8_t rxBuffer[64] = {0};
-  uint32_t count = 0;
-  HAL_StatusTypeDef status;
-
-  dbg("\r\n--- MODEM POLLING TEST ---\r\n");
-
-  modemSend("AT\r\n");
-
-  HAL_Delay(100);
-
-  while (count < sizeof(rxBuffer))
-  {
-    status = HAL_UART_Receive(MODEM_UART, &rxBuffer[count], 1, 300);
-
-    if (status == HAL_OK)
-      count++;
-    else
-      break;
-  }
-
-  dbg("Received %lu bytes\r\n", (unsigned long)count);
-
-  if (count > 0)
-  {
-    dbg("MODEM RESPONSE:\r\n");
-    HAL_UART_Transmit(DEBUG_UART, rxBuffer, (uint16_t)count, 1000);
-    dbg("\r\n");
-  }
-  else
-  {
-    dbg("No modem response!\r\n");
-    dbg("UART ERROR: 0x%lX\r\n", (unsigned long)MODEM_UART->ErrorCode);
-  }
-
-  /* Start interrupt reception after polling */
-  if (HAL_UART_Receive_IT(MODEM_UART, &rxByte, 1) != HAL_OK)
-  {
-    dbg("ERROR starting UART interrupt reception\r\n");
-  }
+  /* Start interrupt reception from the modem */
+  HAL_UART_Receive_IT(MODEM_UART, &rxByte, 1);
 
   HAL_Delay(2000);   /* modem power-up time */
 
@@ -521,7 +485,7 @@ int main(void)
     updateHeartbeat();
 
     if (mqttConnected &&
-        (HAL_GetTick() - lastPublish) >= 1000U)
+        (HAL_GetTick() - lastPublish) >= 30000U)
     {
       lastPublish = HAL_GetTick();
       publishMQTT("hello world");
@@ -662,7 +626,16 @@ static void MX_USART2_UART_Init(void)
 {
 
   /* USER CODE BEGIN USART2_Init 0 */
-
+  /* Clock + pins (needed when USART2 GPIO/clock is not already set up in MSP) */
+  GPIO_InitTypeDef g = {0};
+  __HAL_RCC_USART2_CLK_ENABLE();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  g.Pin       = GPIO_PIN_2 | GPIO_PIN_3;
+  g.Mode      = GPIO_MODE_AF_PP;
+  g.Pull      = GPIO_PULLUP;
+  g.Speed     = GPIO_SPEED_FREQ_LOW;
+  g.Alternate = GPIO_AF7_USART2;
+  HAL_GPIO_Init(GPIOA, &g);
   /* USER CODE END USART2_Init 0 */
 
   /* USER CODE BEGIN USART2_Init 1 */
@@ -681,9 +654,8 @@ static void MX_USART2_UART_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN USART2_Init 2 */
-  HAL_NVIC_SetPriority(USART2_IRQn, 1, 0);        /* USART2: USART2_IRQn */
-  HAL_NVIC_EnableIRQ(USART2_IRQn);                /* USART2: USART2_IRQn */
-   /* USER CODE END USART6_Init 2 */
+  HAL_NVIC_SetPriority(USART2_IRQn, 1, 0);
+  HAL_NVIC_EnableIRQ(USART2_IRQn);
   /* USER CODE END USART2_Init 2 */
 
 }
@@ -699,14 +671,14 @@ static void MX_USART6_UART_Init(void)
   /* USER CODE BEGIN USART6_Init 0 */
   /* Clock + pins (only needed while USART6 is not enabled in the .ioc) */
   GPIO_InitTypeDef g = {0};
-  __HAL_RCC_USART6_CLK_ENABLE();                  /* USART2: __HAL_RCC_USART2_CLK_ENABLE(); */
-  __HAL_RCC_GPIOC_CLK_ENABLE();                   /* USART2: __HAL_RCC_GPIOA_CLK_ENABLE(); */
-  g.Pin       = GPIO_PIN_6 | GPIO_PIN_7;          /* USART2: GPIO_PIN_2 | GPIO_PIN_3 */
+  __HAL_RCC_USART6_CLK_ENABLE();
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  g.Pin       = GPIO_PIN_6 | GPIO_PIN_7;
   g.Mode      = GPIO_MODE_AF_PP;
   g.Pull      = GPIO_PULLUP;
   g.Speed     = GPIO_SPEED_FREQ_LOW;
-  g.Alternate = GPIO_AF8_USART6;                  /* USART2: GPIO_AF7_USART2 */
-  HAL_GPIO_Init(GPIOC, &g);                       /* USART2: GPIOA */
+  g.Alternate = GPIO_AF8_USART6;
+  HAL_GPIO_Init(GPIOC, &g);
   /* USER CODE END USART6_Init 0 */
 
   /* USER CODE BEGIN USART6_Init 1 */
@@ -725,8 +697,7 @@ static void MX_USART6_UART_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN USART6_Init 2 */
-  HAL_NVIC_SetPriority(USART6_IRQn, 1, 0);        /* USART2: USART2_IRQn */
-  HAL_NVIC_EnableIRQ(USART6_IRQn);                /* USART2: USART2_IRQn */
+
   /* USER CODE END USART6_Init 2 */
 
 }
