@@ -521,7 +521,7 @@ int main(void)
     updateHeartbeat();
 
     if (mqttConnected &&
-        (HAL_GetTick() - lastPublish) >= 1000U)
+        (HAL_GetTick() - lastPublish) >= 30000U)
     {
       lastPublish = HAL_GetTick();
       publishMQTT("hello world");
